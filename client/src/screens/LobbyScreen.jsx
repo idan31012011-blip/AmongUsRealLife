@@ -3,11 +3,12 @@ import { useGame } from '../context/GameContext';
 import { useLanguage } from '../context/LanguageContext';
 import socket from '../socket';
 import { QRCodeSVG } from 'qrcode.react';
+import { clearSavedGame } from '../session';
 import SettingsPanel from '../components/SettingsPanel';
 import Modal from '../components/Modal';
 
 export default function LobbyScreen() {
-  const { state } = useGame();
+  const { state, dispatch } = useGame();
   const { t } = useLanguage();
   const { gameCode, players, isManager, myId, rooms, settings, stationAssignments, easyModePlayers } = state;
   const [copied, setCopied] = useState(false);
@@ -41,6 +42,12 @@ export default function LobbyScreen() {
     if (!pendingTransferTarget) return;
     socket.emit('transfer_manager', { code: gameCode, targetId: pendingTransferTarget.id });
     setPendingTransferTarget(null);
+  }
+
+  function leaveGame() {
+    clearSavedGame();
+    socket.emit('leave_game', {});
+    dispatch({ type: 'RESET_TO_HOME' });
   }
 
   const need = 3 - activePlayers.length;
@@ -133,6 +140,8 @@ export default function LobbyScreen() {
           <p className="waiting-text">{t('waitingForHost')}</p>
         </div>
       )}
+
+      <button className="btn btn-ghost btn-small" onClick={leaveGame}>{t('leaveGame')}</button>
 
       {showSettings && (
         <SettingsPanel

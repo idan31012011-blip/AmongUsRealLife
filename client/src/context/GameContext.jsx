@@ -1,5 +1,6 @@
 import { createContext, useContext, useReducer, useEffect } from 'react';
 import socket from '../socket';
+import { getSavedGame, saveGame, clearSavedGame } from '../session';
 import { playRoomLock, playGlobalLockdownAlarm, playCriticalCountdownAlarm } from '../sounds';
 
 const GameContext = createContext(null);
@@ -55,6 +56,10 @@ const initialState = {
   gameCode: null,
   phase: 'home',         // 'home' | 'setup' | 'lobby' | 'role_reveal' | 'gameplay' | 'station' | 'meeting_animation' | 'voting' | 'game_end'
   isOnline: true,
+  sessionReplaced: false, // this player was opened in another tab or window
+  syncCount: 0,          // goes up each time the full state arrives from the server
+  takeoverPending: null, // name we asked to take over, waiting for the host
+  takeoverRequests: [],  // host only: [{ requestId, name, roomName }]
   myId: null,
   myRole: null,          // 'imposter' | 'crewmate' | 'station'
   myName: null,
@@ -67,8 +72,8 @@ const initialState = {
   taskProgressPercent: 0,
   killCooldownUntil: 0,
   hasCalledEmergency: false,
-  votes: {},             // { socketId: socketId | 'skip' } revealed after all vote
-  voteCounts: {},        // { socketId: count } shown during/after voting
+  votes: {},             // { playerId: playerId | 'skip' } revealed after all vote
+  voteCounts: {},        // { playerId: count } shown during/after voting
   myVote: null,
   totalVotesIn: 0,
   winner: null,
@@ -82,6 +87,8 @@ const initialState = {
   myCode: null,              // 3-digit string, non-station players only
   stationRoom: null,         // room this device is a station for
   stationHasMeeting: false,  // whether this station device has the meeting button
+  stationCriticalCode: null, // Critical Countdown code, only on the station that shows it
+  stationEngineerName: null, // Engineer's name, only on the station that fixes Task Lockdown
   stationCameras: null,      // [{ stationId, roomName }] | null — set only on the camera monitor station
   stationAssignments: [],    // [{ playerId, roomName, playerName, hasMeeting }] — lobby
   pendingStationNotice: null, // { roomName } — shown when station disconnects
@@ -94,6 +101,93 @@ const initialState = {
   easyModePlayers: [],       // [playerId] — players assigned easy mode (lobby only)
   isEasyMode: false,         // whether this player is in easy mode
 };
+
+// Turn the server's full snapshot (buildSnapshot in socketHandlers.js) into
+// client state. Starts from initialState so nothing stale survives a reconnect.
+function buildSyncedState(state, snap) {
+  const sab = snap.sabotage;
+  const next = {
+    ...initialState,
+    syncCount: state.syncCount + 1,
+    gameCode: snap.code,
+    phase: snap.phase,
+    myId: snap.myId,
+    myName: snap.myName,
+    managerId: snap.managerId,
+    isManager: snap.managerId === snap.myId,
+    takeoverRequests: snap.managerId === snap.myId ? state.takeoverRequests : [],
+    players: snap.players,
+    rooms: snap.rooms,
+    settings: snap.settings,
+    stationAssignments: snap.stationAssignments,
+    easyModePlayers: snap.easyModePlayers,
+    myRole: snap.role ?? null,
+  };
+
+  if (snap.phase === 'lobby') return next;
+  if (snap.phase === 'game_end') {
+    return { ...next, winner: snap.result.winner, winReason: snap.result.reason, players: snap.result.players };
+  }
+
+  next.taskProgressPercent = snap.taskProgressPercent;
+  next.sabotage = {
+    lockedRooms: sab.lockedRooms,
+    roomLockCooldowns: sab.roomLockCooldowns ?? {},
+    globalLockdownActive: sab.globalLockdown.active,
+    globalLockdownExpiresAt: sab.globalLockdown.expiresAt,
+    globalLockdownCooldownUntil: sab.globalLockdown.cooldownUntil ?? 0,
+    globalLockdownUsesLeft: sab.globalLockdown.usesLeft ?? 0,
+    criticalCountdownActive: sab.criticalCountdown.active,
+    criticalCountdownExpiresAt: sab.criticalCountdown.expiresAt,
+    criticalCountdownCooldownUntil: sab.criticalCountdown.cooldownUntil ?? 0,
+    criticalCountdownUsesLeft: sab.criticalCountdown.usesLeft ?? 0,
+    criticalCountdownStationRoom: sab.criticalCountdown.stationRoom,
+    taskLockdownActive: sab.taskLockdown.active,
+    taskLockdownStationRoom: sab.taskLockdown.stationRoom,
+    taskLockdownCooldownUntil: sab.taskLockdown.cooldownUntil ?? 0,
+    taskLockdownUsesLeft: sab.taskLockdown.usesLeft ?? 0,
+  };
+
+  if (snap.station) {
+    return {
+      ...next,
+      phase: 'station',
+      stationRoom: snap.station.roomName,
+      stationHasMeeting: snap.station.hasMeeting,
+      stationCameras: snap.station.cameras,
+      stationCriticalCode: snap.station.criticalCode,
+      stationEngineerName: snap.station.engineerName,
+    };
+  }
+
+  // Let a full-screen moment that is still playing on this phone finish
+  if (snap.phase === 'voting' && state.phase === 'meeting_animation') next.phase = 'meeting_animation';
+  if (snap.phase === 'gameplay' && state.phase === 'killed' && !snap.isAlive) next.phase = 'killed';
+
+  return {
+    ...next,
+    myTasks: snap.myTasks,
+    isAlive: snap.isAlive,
+    killCooldownUntil: snap.killCooldownUntil,
+    hasCalledEmergency: snap.hasCalledEmergency,
+    myCode: snap.myCode,
+    isEasyMode: snap.isEasyMode,
+    isDoctor: snap.isDoctor,
+    isEngineer: snap.isEngineer,
+    isAnalyst: snap.isAnalyst,
+    analystProgress: snap.analystProgress,
+    canUndoSelfKill: snap.canUndoSelfKill,
+    reportBodyWindowEnd: snap.reportBodyWindowEnd,
+    lastMeeting: snap.lastMeeting,
+    myVote: snap.myVote,
+    totalVotesIn: snap.totalVotesIn,
+    votes: snap.voteResults?.votes ?? {},
+    voteCounts: snap.voteResults?.voteCounts ?? {},
+    ejectedPlayer: snap.voteResults?.ejected ?? null,
+    pendingLockNotification: sab.globalLockdown.active && snap.role !== 'imposter'
+      ? { type: 'global', expiresAt: sab.globalLockdown.expiresAt } : null,
+  };
+}
 
 function reducer(state, action) {
   // Station devices must not be knocked out of the 'station' phase by game events
@@ -114,6 +208,7 @@ function reducer(state, action) {
           criticalCountdownExpiresAt: action.expiresAt,
           criticalCountdownStationRoom: action.stationRoom,
         },
+        stationCriticalCode: null, // the chosen station gets its code right after this
       };
     }
     if (action.type === 'CRITICAL_COUNTDOWN_SUCCESS') {
@@ -125,39 +220,41 @@ function reducer(state, action) {
           criticalCountdownExpiresAt: null,
           criticalCountdownStationRoom: null,
         },
+        stationCriticalCode: null,
       };
     }
   }
 
   switch (action.type) {
     case 'CONNECTION_LOST':
-      return { ...state, isOnline: false };
+      return { ...state, isOnline: false, takeoverPending: null };
 
     case 'CONNECTION_RESTORED':
-      return { ...state, isOnline: true };
+      return { ...state, isOnline: true, sessionReplaced: false };
 
-    case 'SET_MY_ID':
-      return { ...state, myId: action.id };
+    case 'SESSION_REPLACED':
+      return { ...state, isOnline: false, sessionReplaced: true };
+
+    case 'STATE_SYNC':
+      return buildSyncedState(state, action.snapshot);
+
+    case 'TAKEOVER_PENDING':
+      return { ...state, takeoverPending: action.name };
+
+    case 'TAKEOVER_REQUESTS':
+      return { ...state, takeoverRequests: action.requests };
+
+    case 'STATION_CRITICAL_CODE':
+      return { ...state, stationCriticalCode: action.criticalCode };
+
+    case 'STATION_ENGINEER_INFO':
+      return { ...state, stationEngineerName: action.engineerName };
 
     case 'GO_TO_SETUP':
       return { ...state, phase: 'setup' };
 
     case 'GAME_CREATED':
-      return { ...state, gameCode: action.code, phase: 'lobby', isManager: true };
-
-    case 'GAME_JOINED':
-      return {
-        ...state,
-        gameCode: action.code,
-        phase: 'lobby',
-        players: action.players,
-        rooms: action.rooms,
-        settings: action.settings ?? state.settings,
-        isManager: action.isManager,
-        managerId: action.managerId ?? state.managerId,
-        stationAssignments: action.stationAssignments ?? state.stationAssignments,
-        easyModePlayers: action.easyModePlayers ?? state.easyModePlayers,
-      };
+      return { ...state, gameCode: action.code };
 
     case 'EASY_MODE_UPDATED':
       return { ...state, easyModePlayers: action.easyModePlayers };
@@ -227,9 +324,20 @@ function reducer(state, action) {
         ...state,
         myTasks: state.myTasks.map(task => {
           const reverted = action.revertedTasks.find(r => r.taskId === task.id);
-          return reverted ? { ...task, type: 'regular' } : task;
+          return reverted ? { ...task, type: 'regular', description: reverted.description } : task;
         }),
         pendingStationNotice: { roomName: action.roomName },
+      };
+
+    case 'STATION_RECONNECTED':
+      return {
+        ...state,
+        myTasks: state.myTasks.map(task => {
+          const restored = action.restoredTasks.find(r => r.taskId === task.id);
+          return restored ? { ...task, type: 'station', description: restored.description } : task;
+        }),
+        pendingStationNotice: state.pendingStationNotice?.roomName === action.roomName
+          ? null : state.pendingStationNotice,
       };
 
     case 'DISMISS_STATION_NOTICE':
@@ -373,6 +481,7 @@ function reducer(state, action) {
         ...state,
         managerId: action.newManagerId,
         isManager: state.myId === action.newManagerId,
+        takeoverRequests: state.myId === action.newManagerId ? state.takeoverRequests : [],
       };
 
     case 'PLAYER_KILLED_BY_MANAGER':
@@ -407,67 +516,13 @@ function reducer(state, action) {
         isEasyMode: false,
       };
 
-    case 'GAME_STATE_RESTORED': {
-      const restoredSabotage = action.sabotage
-        ? {
-            lockedRooms: action.sabotage.lockedRooms ?? [],
-            roomLockCooldowns: action.sabotage.roomLockCooldowns ?? {},
-            globalLockdownActive: action.sabotage.globalLockdown?.active ?? false,
-            globalLockdownExpiresAt: action.sabotage.globalLockdown?.expiresAt ?? null,
-            globalLockdownCooldownUntil: action.sabotage.globalLockdown?.cooldownUntil ?? 0,
-            globalLockdownUsesLeft: action.sabotage.globalLockdown?.usesLeft ?? state.settings.maxGlobalLockdowns,
-            criticalCountdownActive: action.sabotage.criticalCountdown?.active ?? false,
-            criticalCountdownExpiresAt: action.sabotage.criticalCountdown?.expiresAt ?? null,
-            criticalCountdownCooldownUntil: action.sabotage.criticalCountdown?.cooldownUntil ?? 0,
-            criticalCountdownUsesLeft: action.sabotage.criticalCountdown?.usesLeft ?? 1,
-            criticalCountdownStationRoom: null,
-            taskLockdownActive: action.sabotage.taskLockdown?.active ?? false,
-            taskLockdownStationRoom: action.sabotage.taskLockdown?.stationRoom ?? null,
-            taskLockdownCooldownUntil: action.sabotage.taskLockdown?.cooldownUntil ?? 0,
-            taskLockdownUsesLeft: action.sabotage.taskLockdown?.usesLeft ?? 1,
-          }
-        : state.sabotage;
-
-      // If reconnecting during an active lockdown, show the notification (no alarm replay)
-      const restoredNotification = restoredSabotage.globalLockdownActive
-        ? { type: 'global', expiresAt: restoredSabotage.globalLockdownExpiresAt }
-        : null;
-
-      return {
-        ...state,
-        gameCode: action.code,
-        phase: action.phase,
-        players: action.players,
-        rooms: action.rooms,
-        settings: action.settings ?? state.settings,
-        myRole: action.role,
-        myTasks: action.myTasks,
-        isAlive: action.isAlive,
-        taskProgressPercent: action.taskProgressPercent,
-        killCooldownUntil: action.killCooldownUntil || 0,
-        hasCalledEmergency: action.hasCalledEmergency || false,
-        isManager: action.isManager,
-        managerId: action.managerId ?? state.managerId,
-        sabotage: restoredSabotage,
-        pendingLockNotification: restoredNotification,
-        myCode: action.myCode ?? state.myCode,
-        isDoctor: action.isDoctor ?? state.isDoctor,
-        isEngineer: action.isEngineer ?? state.isEngineer,
-        isAnalyst: action.isAnalyst ?? state.isAnalyst,
-        canUndoSelfKill: action.canUndoSelfKill ?? false,
-        myVote: action.myVote ?? null,
-        totalVotesIn: action.totalVotesIn ?? state.totalVotesIn,
-      };
-    }
-
     case 'KILL_COOLDOWN_STARTED':
       return { ...state, killCooldownUntil: action.cooldownUntil };
 
     case 'PLAYER_KICKED':
       if (action.playerId === state.myId) {
         // I was kicked — go home
-        localStorage.removeItem('gameCode');
-        localStorage.removeItem('playerName');
+        clearSavedGame();
         return { ...initialState, myId: state.myId, error: 'You were removed from the game.' };
       }
       return { ...state, players: state.players.filter(p => p.id !== action.playerId) };
@@ -481,13 +536,9 @@ function reducer(state, action) {
         isAlive: action.playerId === state.myId ? false : state.isAlive,
       };
 
-    case 'SET_MY_NAME':
-      return { ...state, myName: action.name };
-
     case 'RESET_TO_HOME':
-      localStorage.removeItem('gameCode');
-      localStorage.removeItem('playerName');
-      return { ...initialState, myId: state.myId };
+      clearSavedGame();
+      return { ...initialState, myId: state.myId, isOnline: action.isOnline ?? state.isOnline };
 
     case 'SET_ERROR':
       return { ...state, error: action.message };
@@ -595,6 +646,7 @@ function reducer(state, action) {
           taskLockdownActive: true,
           taskLockdownStationRoom: action.stationRoom,
         },
+        stationEngineerName: null, // the chosen station is told right after this
       };
 
     case 'TASK_LOCKDOWN_FIXED':
@@ -605,6 +657,7 @@ function reducer(state, action) {
           taskLockdownActive: false,
           taskLockdownStationRoom: null,
         },
+        stationEngineerName: null,
       };
 
     case 'DISMISS_LOCK_NOTIFICATION':
@@ -619,23 +672,70 @@ export function GameProvider({ children }) {
   const [state, dispatch] = useReducer(reducer, initialState);
 
   useEffect(() => {
-    // Connection state
-    socket.on('connect', () => {
-      dispatch({ type: 'SET_MY_ID', id: socket.id });
-      dispatch({ type: 'CONNECTION_RESTORED' });
-    });
-    if (socket.id) dispatch({ type: 'SET_MY_ID', id: socket.id });
+    // Every new connection starts by going back into the saved game, if any.
+    // The "connection lost" overlay stays up until the full state has arrived.
+    function onConnect() {
+      const code = getSavedGame();
+      if (!code) return dispatch({ type: 'CONNECTION_RESTORED' });
+      const connectionId = socket.id;
+      socket.timeout(4000).emit('resume_game', { code }, (err, res) => {
+        if (socket.id !== connectionId) return; // reconnected again meanwhile
+        if (err) return onConnect(); // no answer — ask again
+        if (!res.ok) {
+          dispatch({ type: 'RESET_TO_HOME', isOnline: true });
+          showError('gameGoneError');
+        }
+      });
+    }
+
+    function showError(message) {
+      dispatch({ type: 'SET_ERROR', message });
+      setTimeout(() => dispatch({ type: 'CLEAR_ERROR' }), 4000);
+    }
+
+    socket.on('connect', onConnect);
+    if (socket.connected) onConnect();
 
     socket.on('disconnect', () => {
       dispatch({ type: 'CONNECTION_LOST' });
     });
 
-    socket.on('game_created', ({ code }) => {
-      dispatch({ type: 'GAME_CREATED', code });
+    socket.on('session_replaced', () => {
+      dispatch({ type: 'SESSION_REPLACED' });
     });
 
-    socket.on('game_joined', data => {
-      dispatch({ type: 'GAME_JOINED', ...data });
+    socket.on('state_sync', snapshot => {
+      saveGame(snapshot.code);
+      dispatch({ type: 'STATE_SYNC', snapshot });
+    });
+
+    socket.on('takeover_pending', ({ name }) => {
+      dispatch({ type: 'TAKEOVER_PENDING', name });
+    });
+
+    socket.on('takeover_declined', () => {
+      dispatch({ type: 'TAKEOVER_PENDING', name: null });
+      showError('takeoverDeclined');
+    });
+
+    socket.on('takeover_requests', ({ requests }) => {
+      dispatch({ type: 'TAKEOVER_REQUESTS', requests });
+    });
+
+    socket.on('critical_countdown_code', ({ criticalCode }) => {
+      dispatch({ type: 'STATION_CRITICAL_CODE', criticalCode });
+    });
+
+    socket.on('task_lockdown_station_info', ({ engineerName }) => {
+      dispatch({ type: 'STATION_ENGINEER_INFO', engineerName });
+    });
+
+    socket.on('station_reconnected', data => {
+      dispatch({ type: 'STATION_RECONNECTED', ...data });
+    });
+
+    socket.on('game_created', ({ code }) => {
+      dispatch({ type: 'GAME_CREATED', code });
     });
 
     socket.on('player_joined', ({ player }) => {
@@ -778,10 +878,6 @@ export function GameProvider({ children }) {
       dispatch({ type: 'GAME_RESET', ...data });
     });
 
-    socket.on('game_state_restored', data => {
-      dispatch({ type: 'GAME_STATE_RESTORED', ...data });
-    });
-
     socket.on('settings_updated', ({ settings }) => {
       dispatch({ type: 'SETTINGS_UPDATED', settings });
     });
@@ -833,15 +929,15 @@ export function GameProvider({ children }) {
     });
 
     socket.on('error', ({ message }) => {
-      dispatch({ type: 'SET_ERROR', message });
-      setTimeout(() => dispatch({ type: 'CLEAR_ERROR' }), 4000);
+      showError(message);
     });
 
     return () => {
-      socket.off('connect');
+      socket.off('connect', onConnect);
+      ['session_replaced', 'state_sync', 'takeover_pending', 'takeover_declined', 'takeover_requests',
+        'critical_countdown_code', 'task_lockdown_station_info', 'station_reconnected'].forEach(e => socket.off(e));
       socket.off('disconnect');
       socket.off('game_created');
-      socket.off('game_joined');
       socket.off('player_joined');
       socket.off('player_left');
       socket.off('player_reconnected');
@@ -877,7 +973,6 @@ export function GameProvider({ children }) {
       socket.off('player_kicked');
       socket.off('game_over');
       socket.off('game_reset');
-      socket.off('game_state_restored');
       socket.off('settings_updated');
       socket.off('easy_mode_updated');
       socket.off('rooms_updated');
@@ -944,7 +1039,8 @@ export function GameProvider({ children }) {
 
     window.addEventListener('devicemotion', handleMotion);
     const interval = setInterval(() => {
-      socket.emit('motion_update', { code: state.gameCode, magnitude: lastMagnitude });
+      // volatile: never queue these up while offline
+      socket.volatile.emit('motion_update', { code: state.gameCode, magnitude: lastMagnitude });
     }, 100);
 
     return () => {

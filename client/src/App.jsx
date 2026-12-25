@@ -1,4 +1,5 @@
 import { useGame } from './context/GameContext';
+import { useLanguage } from './context/LanguageContext';
 import HomeScreen from './screens/HomeScreen';
 import ManagerSetupScreen from './screens/ManagerSetupScreen';
 import LobbyScreen from './screens/LobbyScreen';
@@ -9,10 +10,12 @@ import MeetingAnimationScreen from './screens/MeetingAnimationScreen';
 import VotingScreen from './screens/VotingScreen';
 import GameEndScreen from './screens/GameEndScreen';
 import StationScreen from './screens/StationScreen';
+import TakeoverPrompt from './components/TakeoverPrompt';
 import ReconnectOverlay from './components/ReconnectOverlay';
 
 export default function App() {
   const { state } = useGame();
+  const { t } = useLanguage();
 
   const screens = {
     home: <HomeScreen />,
@@ -33,11 +36,12 @@ export default function App() {
   return (
     <div className="app">
       {state.error && (
-        <div className="error-toast">{state.error}</div>
+        <div className="error-toast">{t(state.error)}</div>
       )}
       {screens[state.phase] ?? <HomeScreen />}
+      {state.isManager && state.takeoverRequests.length > 0 && <TakeoverPrompt />}
       {!state.isOnline && inGame && (
-        <ReconnectOverlay gameCode={state.gameCode} playerName={state.myName} />
+        <ReconnectOverlay gameCode={state.gameCode} playerName={state.myName} replaced={state.sessionReplaced} />
       )}
     </div>
   );

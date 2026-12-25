@@ -42,14 +42,10 @@ export default function ManagerSetupScreen() {
     }
 
     const name = managerName.trim();
-    localStorage.setItem('playerName', name);
-    dispatch({ type: 'SET_MY_NAME', name });
-
-    socket.emit('create_game', { rooms: finalRooms });
     socket.once('game_created', ({ code }) => {
-      localStorage.setItem('gameCode', code);
       socket.emit('join_game', { code, name });
     });
+    socket.emit('create_game', { rooms: finalRooms });
   }
 
   return (

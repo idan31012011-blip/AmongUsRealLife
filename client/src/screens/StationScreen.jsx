@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useGame } from '../context/GameContext';
 import { useLanguage } from '../context/LanguageContext';
 import socket from '../socket';
@@ -35,16 +35,18 @@ export default function StationScreen() {
   const [abortCooldowns, setAbortCooldowns] = useState({}); // { playerId: expiresAt }
 
   // Critical countdown state (only populated on the designated station)
-  const [criticalCode, setCriticalCode] = useState(null);
+  const criticalCode = state.stationCriticalCode;
   const [ccEntered, setCcEntered] = useState('');
   const [ccError, setCcError] = useState(null);
   const [ccSubmitting, setCcSubmitting] = useState(false);
+
+  const unconfirmedRef = useRef(null); // playerId whose finished mini-game the server hasn't confirmed
 
   const criticalCountdownActive = state.sabotage?.criticalCountdownActive ?? false;
   const criticalCountdownStationRoom = state.sabotage?.criticalCountdownStationRoom ?? null;
 
   // Task lockdown fix state (only populated on the pinned station)
-  const [engineerFixInfo, setEngineerFixInfo] = useState(null); // { engineerName }
+  const engineerName = state.stationEngineerName;
   const [tlEntered, setTlEntered] = useState('');
   const [tlError, setTlError] = useState(null);
   const [tlValidated, setTlValidated] = useState(false);
@@ -88,20 +90,19 @@ export default function StationScreen() {
     }
 
     function onSuccess({ playerName }) {
+      unconfirmedRef.current = null;
       setCurrentPlayerName(playerName);
       setUiPhase('success');
       setTimeout(() => { setUiPhase('idle'); setEnteredCode(''); setCurrentPlayerId(null); setCurrentPlayerName(null); }, 3000);
     }
 
-    function onCriticalCode({ criticalCode: code }) {
-      setCriticalCode(code);
+    function onCriticalCode() {
       setCcEntered('');
       setCcError(null);
       setCcSubmitting(false);
     }
 
     function onCriticalSuccess() {
-      setCriticalCode(null);
       setCcEntered('');
       setCcError(null);
       setCcSubmitting(false);
@@ -113,8 +114,7 @@ export default function StationScreen() {
       setCcEntered('');
     }
 
-    function onTaskLockdownStationInfo({ engineerName }) {
-      setEngineerFixInfo({ engineerName });
+    function onTaskLockdownStationInfo() {
       setTlEntered('');
       setTlError(null);
       setTlValidated(false);
@@ -133,7 +133,6 @@ export default function StationScreen() {
     }
 
     function onTaskLockdownFixed() {
-      setEngineerFixInfo(null);
       setTlEntered('');
       setTlError(null);
       setTlValidated(false);
@@ -159,6 +158,17 @@ export default function StationScreen() {
       socket.off('task_lockdown_fixed', onTaskLockdownFixed);
     };
   }, [t, abortCooldowns]);
+
+  // Back online: anything sent just before the drop may have been lost, so
+  // repeat a finished mini-game and unlock forms that were waiting for a reply.
+  useEffect(() => {
+    if (unconfirmedRef.current) {
+      socket.emit('station_task_complete', { code: gameCode, playerId: unconfirmedRef.current });
+    }
+    setUiPhase(p => (p === 'entry' ? 'idle' : p));
+    setCcSubmitting(false);
+    setTlSubmitting(false);
+  }, [state.syncCount, gameCode]);
 
   function pressCcDigit(digit) {
     if (ccEntered.length < 5) setCcEntered(c => c + digit);
@@ -210,10 +220,12 @@ export default function StationScreen() {
   }
 
   function handleMiniGameSuccess() {
+    unconfirmedRef.current = currentPlayerId;
     socket.emit('station_task_complete', { code: gameCode, playerId: currentPlayerId });
   }
 
   function abortMiniGame() {
+    unconfirmedRef.current = null;
     setAbortCooldowns(prev => ({ ...prev, [currentPlayerId]: Date.now() + 60000 }));
     setCurrentPlayerId(null);
     setCurrentPlayerName(null);
@@ -228,13 +240,13 @@ export default function StationScreen() {
 
   // Task Lockdown active — this station is either the pinned fix station or just alerted
   if (taskLockdownActive) {
-    if (engineerFixInfo) {
+    if (engineerName) {
       return (
         <div className="screen station-screen tl-station-screen">
           <div className="tl-station-title">{t('taskLockdownStationTitle')}</div>
           {!tlValidated ? (
             <div className="tl-station-entry-section">
-              <p className="tl-station-prompt">{t('taskLockdownNeedsEngineer', engineerFixInfo.engineerName)}</p>
+              <p className="tl-station-prompt">{t('taskLockdownNeedsEngineer', engineerName)}</p>
               <div className="station-code-display" dir="ltr">
                 {tlEntered.padEnd(3, '_').split('').map((ch, i) => (
                   <span key={i} className={`station-code-digit ${ch !== '_' ? 'filled' : ''}`}>{ch}</span>
@@ -265,7 +277,7 @@ export default function StationScreen() {
               </button>
             </div>
           ) : (
-            <WireConnectGame playerName={engineerFixInfo.engineerName} onSuccess={handleTaskLockdownFixSuccess} hard />
+            <WireConnectGame playerName={engineerName} onSuccess={handleTaskLockdownFixSuccess} hard />
           )}
         </div>
       );

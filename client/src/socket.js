@@ -1,41 +1,46 @@
 import { io } from 'socket.io-client';
+import { getDeviceToken } from './session';
 
 // Singleton socket instance
 const socket = io({
-  autoConnect: true,
-  reconnection: true,
-  reconnectionDelay: 1000,
-  reconnectionDelayMax: 10000,
-  // Unlimited retries: this app is played in real life with phones walking
-  // through dead zones and pockets — giving up after a fixed attempt count
-  // just strands a player behind the reconnect overlay for no reason.
+  auth: cb => cb({ token: getDeviceToken() }),
+  // Retry quickly and forever: phones walk through dead zones and pockets
+  reconnectionDelay: 500,
+  reconnectionDelayMax: 3000,
   reconnectionAttempts: Infinity,
-  // Try websocket first (skip the polling handshake step) for faster/steadier
-  // connections on cellular, falling back to polling if it's blocked.
+  timeout: 8000,
+  // Websocket first (faster and steadier on cellular), polling if it's blocked
   transports: ['websocket', 'polling'],
+  tryAllTransports: true,
 });
 
-// On reconnect, attempt to rejoin the game using stored credentials
-socket.on('reconnect', () => {
-  const code = localStorage.getItem('gameCode');
-  const name = localStorage.getItem('playerName');
-  if (code && name) {
-    socket.emit('rejoin_game', { code, name });
-  }
-});
+// Connect right now instead of waiting for the next automatic retry
+export function reconnectNow() {
+  if (socket.connected) return;
+  socket.disconnect(); // cancels a pending retry, otherwise connect() does nothing
+  socket.connect();
+}
 
-// Mobile browsers can silently suspend the websocket (and its own reconnection
-// timers) while the tab is backgrounded or the screen is locked. Force a
-// reconnect check the moment the tab is foregrounded or the network comes
-// back, instead of waiting for socket.io's own backoff to notice.
-function forceReconnectCheck() {
-  if (!socket.connected) socket.connect();
+// After a phone wakes up, its connection can look open but be dead. Ask the
+// server for a quick answer, and start over if none comes.
+let checking = false;
+function checkConnection() {
+  if (!socket.connected) return reconnectNow();
+  if (checking) return;
+  checking = true;
+  const engine = socket.io.engine;
+  socket.timeout(3000).emit('ping_check', err => {
+    checking = false;
+    if (err && socket.io.engine === engine) engine.close();
+  });
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') forceReconnectCheck();
+  if (document.visibilityState === 'visible') checkConnection();
 });
-
-window.addEventListener('online', forceReconnectCheck);
+window.addEventListener('online', checkConnection);
+window.addEventListener('pageshow', e => {
+  if (e.persisted) checkConnection();
+});
 
 export default socket;

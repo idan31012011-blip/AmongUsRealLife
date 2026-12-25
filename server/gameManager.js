@@ -35,7 +35,11 @@ function createGame({ managerId, rooms, settings }) {
     activeCameraView: null,           // { targetStationId, expiresAt, timeoutId } | null
     cameraViewCooldowns: new Map(),   // Map<stationPlayerId, cooldownUntil (ms timestamp)>
     bodyReportWindow: null,           // { bodyId, expiresAt, imposterOnly, timeoutId } | null
-    lobbyCleanupTimeout: null,        // setTimeout handle — deferred cleanup when lobby empties
+    emptyCleanupTimeout: null,        // setTimeout handle — deletes the game if nobody comes back
+    takeoverRequests: new Map(),      // Map<newDeviceId, targetPlayerId> — replacement devices awaiting host approval
+    lastMeeting: null,                // { reason, reporterName, bodyName } — for devices reconnecting mid-vote
+    voteResults: null,                // set once the current vote is resolved, until play resumes
+    result: null,                     // final game_over payload, for devices reconnecting after the end
     settings: {
       killCooldown:           settings?.killCooldown           ?? 20000,
       taskHoldDuration:       settings?.taskHoldDuration       ?? 20000,
@@ -84,9 +88,11 @@ function createGame({ managerId, rooms, settings }) {
       criticalCountdownCooldownUntil: 0,
       criticalCountdownUsesLeft: settings?.maxCriticalCountdowns ?? 1,
       criticalCountdownCode: null,
+      criticalCountdownStationId: null, // station showing the code
       criticalCountdownTimeoutId: null,
       taskLockdownActive: false,
       taskLockdownStationRoom: null,
+      taskLockdownStationId: null,      // station where the Engineer fixes it
       taskLockdownCooldownUntil: 0,
       taskLockdownUsesLeft: settings?.maxTaskLockdowns ?? 1,
     },
@@ -103,7 +109,11 @@ function getGame(code) {
 function deleteGame(code) {
   const game = games.get(code);
   if (game) {
-    if (game.lobbyCleanupTimeout) clearTimeout(game.lobbyCleanupTimeout);
+    if (game.emptyCleanupTimeout) clearTimeout(game.emptyCleanupTimeout);
+    if (game.bodyReportWindow?.timeoutId) clearTimeout(game.bodyReportWindow.timeoutId);
+    for (const player of game.players.values()) {
+      for (const timeoutId of player.awayTimers ?? []) clearTimeout(timeoutId);
+    }
     if (game.votingTimeout) clearTimeout(game.votingTimeout);
     for (const timeoutId of game.progressSyncTimeouts) {
       clearTimeout(timeoutId);

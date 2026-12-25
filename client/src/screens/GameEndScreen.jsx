@@ -5,7 +5,7 @@ import socket from '../socket';
 import { playGameEnd } from '../sounds';
 
 export default function GameEndScreen() {
-  const { state } = useGame();
+  const { state, dispatch } = useGame();
   const { t } = useLanguage();
   const { winner, winReason, players, isManager, gameCode } = state;
   const [stage, setStage] = useState(0);
@@ -85,9 +85,8 @@ export default function GameEndScreen() {
             <button
               className="btn btn-ghost"
               onClick={() => {
-                localStorage.removeItem('gameCode');
-                localStorage.removeItem('playerName');
-                window.location.reload();
+                socket.emit('leave_game', {});
+                dispatch({ type: 'RESET_TO_HOME' });
               }}
             >
               {t('leaveGame')}
